@@ -5,12 +5,13 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::thread;
 use std::time::Duration;
 
-use crate::api::{global_registry, ChannelFlow, ChannelSpec, SessionInfo};
+use crate::api::{global_registry_snapshot, ChannelFlow, ChannelSpec, SessionInfo};
 use crate::diag;
+use crate::remap::RemapTable;
 use crate::target::TargetKind;
 use crate::translate::{CompressionUpdate, ConnectionTranslator, ProtocolState, UpstreamTarget};
 use crate::wire::{decode_raw_frame, read_raw_frame, write_frame, write_nbt_text, Writer};
@@ -118,6 +119,134 @@ impl ProbedChannelStore {
 
 static PROXY_CACHE: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
 static PROBED_CHANNELS: OnceLock<Mutex<ProbedChannelStore>> = OnceLock::new();
+static ACTIVE_SESSIONS: OnceLock<RwLock<ActiveSessions>> = OnceLock::new();
+
+type OutboundServerbound = (i32, Vec<u8>);
+
+#[derive(Clone)]
+struct ActiveSessionHandle {
+    session: Arc<RwLock<SessionInfo>>,
+    in_play: Arc<AtomicBool>,
+    remap: Arc<RwLock<Arc<RemapTable>>>,
+    oob_tx: mpsc::Sender<OutboundServerbound>,
+}
+
+#[derive(Default)]
+struct ActiveSessions {
+    by_id: HashMap<u64, ActiveSessionHandle>,
+    play_order: Vec<u64>,
+}
+
+fn active_sessions_store() -> &'static RwLock<ActiveSessions> {
+    ACTIVE_SESSIONS.get_or_init(|| RwLock::new(ActiveSessions::default()))
+}
+
+fn rw_read<'a, T>(lock: &'a RwLock<T>) -> std::sync::RwLockReadGuard<'a, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn rw_write<'a, T>(lock: &'a RwLock<T>) -> std::sync::RwLockWriteGuard<'a, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn register_active_session(connection_id: u64, handle: ActiveSessionHandle) {
+    let mut store = rw_write(active_sessions_store());
+    store.by_id.insert(connection_id, handle);
+}
+
+fn mark_session_play(connection_id: u64, info: SessionInfo, remap: Arc<RemapTable>) {
+    let handle = {
+        let mut store = rw_write(active_sessions_store());
+        let Some(handle) = store.by_id.get(&connection_id).cloned() else {
+            return;
+        };
+        store.play_order.retain(|&id| id != connection_id);
+        store.play_order.push(connection_id);
+        handle
+    };
+    *rw_write(&handle.session) = info;
+    *rw_write(&handle.remap) = remap;
+    handle.in_play.store(true, Ordering::Release);
+}
+
+fn mark_session_not_play(connection_id: u64) {
+    let handle = {
+        let mut store = rw_write(active_sessions_store());
+        store.play_order.retain(|&id| id != connection_id);
+        store.by_id.get(&connection_id).cloned()
+    };
+    if let Some(handle) = handle {
+        handle.in_play.store(false, Ordering::Release);
+    }
+}
+
+fn unregister_active_session(connection_id: u64) {
+    let removed = {
+        let mut store = rw_write(active_sessions_store());
+        store.play_order.retain(|&id| id != connection_id);
+        store.by_id.remove(&connection_id)
+    };
+    if let Some(handle) = removed {
+        handle.in_play.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn active_sessions() -> Vec<SessionInfo> {
+    let handles: Vec<ActiveSessionHandle> = {
+        let store = rw_read(active_sessions_store());
+        store
+            .play_order
+            .iter()
+            .filter_map(|id| store.by_id.get(id).cloned())
+            .collect()
+    };
+    handles
+        .into_iter()
+        .filter(|h| h.in_play.load(Ordering::Acquire))
+        .map(|h| rw_read(&h.session).clone())
+        .collect()
+}
+
+pub(crate) fn active_connection_id() -> Option<u64> {
+    let store = rw_read(active_sessions_store());
+    store
+        .play_order
+        .iter()
+        .rev()
+        .copied()
+        .find(|id| store.by_id.get(id).is_some_and(|h| h.in_play.load(Ordering::Acquire)))
+}
+
+pub(crate) fn session_remap_snapshot(connection_id: u64) -> Option<Arc<RemapTable>> {
+    let handle = rw_read(active_sessions_store()).by_id.get(&connection_id).cloned()?;
+    let snap = Arc::clone(&rw_read(&handle.remap));
+    Some(snap)
+}
+
+pub(crate) fn send_serverbound_play_raw(
+    connection_id: u64,
+    packet_id_767: i32,
+    payload_767: &[u8],
+) -> Result<(), String> {
+    if packet_id_767 < 0 {
+        return Err(format!("invalid negative 767 packet id {packet_id_767}"));
+    }
+    if packet_id_767 == crate::translate::play::c2s_767::CONFIGURATION_ACKNOWLEDGED {
+        return Err("refusing to send phase-control CONFIGURATION_ACKNOWLEDGED out-of-band".to_owned());
+    }
+    let handle = rw_read(active_sessions_store())
+        .by_id
+        .get(&connection_id)
+        .cloned()
+        .ok_or_else(|| format!("unknown or disconnected connection_id {connection_id}"))?;
+    if !handle.in_play.load(Ordering::Acquire) {
+        return Err(format!("connection_id {connection_id} is not in Play phase"));
+    }
+    handle
+        .oob_tx
+        .send((packet_id_767, payload_767.to_vec()))
+        .map_err(|_| format!("connection_id {connection_id} outbound channel closed"))
+}
 
 fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -204,10 +333,7 @@ pub fn resolve_upstream_target(address: &str) -> Option<UpstreamTarget> {
         return UpstreamTarget::parse(&trimmed[NF_SCHEME_PREFIX.len()..]);
     }
 
-    let matched = global_registry()
-        .read()
-        .ok()
-        .and_then(|reg| reg.match_server(trimmed));
+    let matched = global_registry_snapshot().match_server(trimmed);
     matched.and_then(|raw| UpstreamTarget::parse(&raw))
 }
 
@@ -288,17 +414,18 @@ fn spawn_proxy_for_target(upstream: UpstreamTarget, target: TargetKind) -> io::R
 }
 
 struct DisconnectGuard {
+    connection_id: u64,
+    in_play: Arc<AtomicBool>,
     session: Arc<Mutex<Option<SessionInfo>>>,
 }
 
 impl Drop for DisconnectGuard {
     fn drop(&mut self) {
+        self.in_play.store(false, Ordering::Release);
+        unregister_active_session(self.connection_id);
         let info = lock_or_recover(&self.session).take();
         if let Some(info) = info {
-            let hooks = global_registry()
-                .read()
-                .map(|reg| reg.disconnect_hooks())
-                .unwrap_or_default();
+            let hooks = global_registry_snapshot().disconnect_hooks();
             for hook in hooks {
                 hook(&info);
             }
@@ -332,19 +459,80 @@ fn handle_connection_for_target(
 
     let extra_channels = lock_or_recover(probed_channels_store()).get(&server_addr);
 
-    let translator = Arc::new(Mutex::new(
-        ConnectionTranslator::with_extra_channels_for_target(upstream, extra_channels, target),
-    ));
+    let initial_translator =
+        ConnectionTranslator::with_extra_channels_for_target(upstream, extra_channels, target);
+    let connection_id = initial_translator.session.connection_id;
+    let initial_session = initial_translator.session.clone();
+    let initial_remap = Arc::new(initial_translator.remap.clone());
+
+    let translator = Arc::new(Mutex::new(initial_translator));
     let compression: Arc<Mutex<CompressionState>> =
         Arc::new(Mutex::new(CompressionState::default()));
     let connected_session: Arc<Mutex<Option<SessionInfo>>> = Arc::new(Mutex::new(None));
     let clean_disconnect = Arc::new(AtomicBool::new(false));
+    let in_play = Arc::new(AtomicBool::new(false));
+    let remap_snapshot = Arc::new(RwLock::new(initial_remap));
+    let session_snapshot = Arc::new(RwLock::new(initial_session));
+    let (oob_tx, oob_rx) = mpsc::channel::<OutboundServerbound>();
+
+    register_active_session(
+        connection_id,
+        ActiveSessionHandle {
+            session: Arc::clone(&session_snapshot),
+            in_play: Arc::clone(&in_play),
+            remap: Arc::clone(&remap_snapshot),
+            oob_tx,
+        },
+    );
+
     let _disconnect_guard = DisconnectGuard {
+        connection_id,
+        in_play: Arc::clone(&in_play),
         session: Arc::clone(&connected_session),
     };
 
     let client_writer = Arc::new(Mutex::new(client_stream.try_clone()?));
     let server_writer = Arc::new(Mutex::new(server_stream.try_clone()?));
+
+    // OOB serverbound Play sender thread (drains api::send_play_payload / send_serverbound_play_raw)
+    let oob_translator = Arc::clone(&translator);
+    let oob_compression = Arc::clone(&compression);
+    let oob_server_writer = Arc::clone(&server_writer);
+    let oob_in_play = Arc::clone(&in_play);
+    let oob_handle = thread::Builder::new()
+        .name("nf-bridge-oob".to_owned())
+        .spawn(move || {
+            while let Ok((pkt_id, pkt_payload)) = oob_rx.recv() {
+                if !oob_in_play.load(Ordering::Acquire) {
+                    continue;
+                }
+                let allowed = {
+                    let mut tr = lock_or_recover(&oob_translator);
+                    if tr.c2s_state != ProtocolState::Play {
+                        false
+                    } else {
+                        if pkt_id == crate::translate::play::c2s_767::CONTAINER_CLOSE {
+                            if let Some(&window_id) = pkt_payload.first() {
+                                tr.containers.close_container(i32::from(window_id));
+                            }
+                        }
+                        true
+                    }
+                };
+                if !allowed {
+                    continue;
+                }
+                let server_out = lock_or_recover(&oob_compression).server_out;
+                let mut w = lock_or_recover(&oob_server_writer);
+                if let Err(e) = write_frame(&mut *w, pkt_id, &pkt_payload, server_out) {
+                    eprintln!(
+                        "[nf-bridge] oob write_frame failed (packet_id=0x{pkt_id:02x} ({pkt_id})): {e}"
+                    );
+                    break;
+                }
+                let _ = w.flush();
+            }
+        })?;
 
     // C2S pump thread (Sunrise 777 / Horizon 779 -> NeoForge 767)
     let c2s_translator = Arc::clone(&translator);
@@ -393,22 +581,21 @@ fn handle_connection_for_target(
                 }
             };
 
+            let reg = global_registry_snapshot();
             let step = {
                 let mut tr = lock_or_recover(&c2s_translator);
                 let prev = tr.c2s_state;
-                let Ok(reg) = global_registry().read() else {
-                    eprintln!("[nf-bridge] c2s global_registry lock poisoned (state={prev:?})");
-                    break 'c2s;
-                };
                 match tr.translate_c2s(packet_id, &payload, &reg) {
                     Ok(actions) => {
                         let entered = if prev != ProtocolState::Play
                             && tr.c2s_state == ProtocolState::Play
                         {
-                            Some(tr.session.clone())
+                            Some((tr.session.clone(), Arc::new(tr.remap.clone())))
                         } else {
                             None
                         };
+                        let left_play =
+                            prev == ProtocolState::Play && tr.c2s_state != ProtocolState::Play;
                         // Acquire `c2s_client_writer` before releasing `tr` when replying directly to
                         // the client (e.g. `*:payloads` Offer echo) so the S2C thread cannot
                         // overtake it with a subsequent `FinishConfiguration` or `LoginFinished` update.
@@ -417,12 +604,12 @@ fn handle_connection_for_target(
                         } else {
                             None
                         };
-                        Ok((actions, entered, tr.c2s_state, guard))
+                        Ok((actions, entered, left_play, tr.c2s_state, guard))
                     }
                     Err(e) => Err((prev, e)),
                 }
             };
-            let (actions, entered_play, state_after, client_guard) = match step {
+            let (actions, entered_play, left_play, state_after, client_guard) = match step {
                 Ok(ok) => ok,
                 Err((prev, e)) => {
                     eprintln!(
@@ -459,29 +646,47 @@ fn handle_connection_for_target(
                 }
             }
             let server_out = lock_or_recover(&c2s_compression).server_out;
-            for (fwd_id, fwd_payload) in actions.forward {
+            let entered_info = if let Some((info, remap)) = entered_play {
                 let mut w = lock_or_recover(&c2s_server_writer);
-                if let Err(e) = write_frame(&mut *w, fwd_id, &fwd_payload, server_out) {
-                    eprintln!(
-                        "[nf-bridge] c2s forward write_frame failed (state={state_after:?}, packet_id=0x{fwd_id:02x} ({fwd_id})): {e}"
-                    );
-                    break 'c2s;
+                mark_session_play(info.connection_id, info.clone(), remap);
+                for (fwd_id, fwd_payload) in actions.forward {
+                    if let Err(e) = write_frame(&mut *w, fwd_id, &fwd_payload, server_out) {
+                        eprintln!(
+                            "[nf-bridge] c2s forward write_frame failed (state={state_after:?}, packet_id=0x{fwd_id:02x} ({fwd_id})): {e}"
+                        );
+                        break 'c2s;
+                    }
                 }
+                let _ = w.flush();
+                drop(w);
+                Some(info)
+            } else {
+                for (fwd_id, fwd_payload) in actions.forward {
+                    let mut w = lock_or_recover(&c2s_server_writer);
+                    if let Err(e) = write_frame(&mut *w, fwd_id, &fwd_payload, server_out) {
+                        eprintln!(
+                            "[nf-bridge] c2s forward write_frame failed (state={state_after:?}, packet_id=0x{fwd_id:02x} ({fwd_id})): {e}"
+                        );
+                        break 'c2s;
+                    }
+                }
+                None
+            };
+
+            if left_play {
+                mark_session_not_play(connection_id);
             }
 
             if let Some(upd) = actions.set_compression {
                 lock_or_recover(&c2s_compression).apply(upd);
             }
 
-            if let Some(info) = entered_play {
+            if let Some(info) = entered_info {
                 let mut guard = lock_or_recover(&c2s_connected);
                 if guard.is_none() {
                     *guard = Some(info.clone());
                     drop(guard);
-                    let hooks = global_registry()
-                        .read()
-                        .map(|reg| reg.connect_hooks())
-                        .unwrap_or_default();
+                    let hooks = global_registry_snapshot().connect_hooks();
                     for hook in hooks {
                         hook(&info);
                     }
@@ -528,13 +733,10 @@ fn handle_connection_for_target(
             }
         };
 
+        let reg = global_registry_snapshot();
         let step = {
             let mut tr = lock_or_recover(&translator);
             let prev = tr.s2c_state;
-            let Ok(reg) = global_registry().read() else {
-                eprintln!("[nf-bridge] s2c global_registry lock poisoned (state={prev:?})");
-                break 's2c;
-            };
             match tr.translate_s2c(packet_id, &payload, &reg) {
                 Ok(a) => {
                     let lifecycle_session = if !a.lifecycle_events.is_empty() {
@@ -542,37 +744,58 @@ fn handle_connection_for_target(
                     } else {
                         None
                     };
-                    Ok((a, prev, tr.s2c_state, lifecycle_session))
+                    let should_refresh_remap = (prev == ProtocolState::Configuration
+                        && matches!(
+                            packet_id,
+                            crate::translate::configuration::s2c_767::CUSTOM_PAYLOAD
+                                | crate::translate::configuration::s2c_767::REGISTRY_DATA
+                                | crate::translate::configuration::s2c_767::FINISH_CONFIGURATION
+                        ))
+                        || (prev == ProtocolState::Play
+                            && tr.s2c_state == ProtocolState::Configuration);
+                    let updated_remap = should_refresh_remap.then(|| Arc::new(tr.remap.clone()));
+                    let left_play = prev == ProtocolState::Play
+                        && tr.s2c_state == ProtocolState::Configuration;
+                    Ok((a, prev, tr.s2c_state, lifecycle_session, updated_remap, left_play))
                 }
                 Err(e) => Err((prev, e)),
             }
         };
-        let (actions, state_before, state_after, lifecycle_session) = match step {
-            Ok(ok) => ok,
-            Err((prev, e)) => {
-                eprintln!(
-                    "[nf-bridge] s2c translate_s2c failed (state={prev:?}, packet_id=0x{packet_id:02x} ({packet_id}), payload_len={}): {e}",
-                    payload.len()
-                );
-                if prev == ProtocolState::Play {
-                    continue 's2c;
-                }
-                if let Some((disc_id, disc_payload)) = encode_error_disconnect(prev, &e.to_string())
-                {
-                    clean_disconnect.store(true, Ordering::Release);
-                    let thr = lock_or_recover(&compression).client_out;
-                    {
-                        let mut w = lock_or_recover(&client_writer);
-                        let _ = write_frame(&mut *w, disc_id, &disc_payload, thr);
-                        let _ = w.flush();
-                        let _ = w.shutdown(Shutdown::Write);
+        let (actions, state_before, state_after, lifecycle_session, updated_remap, left_play) =
+            match step {
+                Ok(ok) => ok,
+                Err((prev, e)) => {
+                    eprintln!(
+                        "[nf-bridge] s2c translate_s2c failed (state={prev:?}, packet_id=0x{packet_id:02x} ({packet_id}), payload_len={}): {e}",
+                        payload.len()
+                    );
+                    if prev == ProtocolState::Play {
+                        continue 's2c;
                     }
-                    let _ = lock_or_recover(&server_writer).shutdown(Shutdown::Both);
-                    thread::sleep(Duration::from_millis(50));
+                    if let Some((disc_id, disc_payload)) =
+                        encode_error_disconnect(prev, &e.to_string())
+                    {
+                        clean_disconnect.store(true, Ordering::Release);
+                        let thr = lock_or_recover(&compression).client_out;
+                        {
+                            let mut w = lock_or_recover(&client_writer);
+                            let _ = write_frame(&mut *w, disc_id, &disc_payload, thr);
+                            let _ = w.flush();
+                            let _ = w.shutdown(Shutdown::Write);
+                        }
+                        let _ = lock_or_recover(&server_writer).shutdown(Shutdown::Both);
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    break 's2c;
                 }
-                break 's2c;
-            }
-        };
+            };
+
+        if let Some(new_remap) = updated_remap {
+            *rw_write(&remap_snapshot) = new_remap;
+        }
+        if left_play {
+            mark_session_not_play(connection_id);
+        }
 
         if !actions.probed_channels.is_empty() {
             let (total, sb, cb, bi) = lock_or_recover(probed_channels_store()).record(
@@ -622,16 +845,14 @@ fn handle_connection_for_target(
         }
 
         if let Some(session_info) = lifecycle_session {
+            let reg_snap = global_registry_snapshot();
             for event in actions.lifecycle_events {
-                let hooks = global_registry()
-                    .read()
-                    .map(|reg| match event {
-                        crate::translate::LifecycleEvent::Respawn => reg.respawn_hooks(),
-                        crate::translate::LifecycleEvent::StartConfiguration => {
-                            reg.start_configuration_hooks()
-                        }
-                    })
-                    .unwrap_or_default();
+                let hooks = match event {
+                    crate::translate::LifecycleEvent::Respawn => reg_snap.respawn_hooks(),
+                    crate::translate::LifecycleEvent::StartConfiguration => {
+                        reg_snap.start_configuration_hooks()
+                    }
+                };
                 for hook in hooks {
                     hook(&session_info);
                 }
@@ -651,9 +872,11 @@ fn handle_connection_for_target(
         }
     }
 
+    unregister_active_session(connection_id);
     let _ = lock_or_recover(&client_writer).shutdown(Shutdown::Both);
     let _ = lock_or_recover(&server_writer).shutdown(Shutdown::Both);
     let _ = c2s_handle.join();
+    let _ = oob_handle.join();
     Ok(())
 }
 
@@ -1635,5 +1858,281 @@ mod tests {
 
         drop(client);
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn oob_c2s_send_registry_lookup_and_local_menu_work_without_deadlock() {
+        use crate::api::{
+            self, ChannelFlow, ChannelSpec, MappedMenu, PayloadAction, RegistryKind,
+        };
+        use crate::translate::{configuration, play};
+        use crate::wire::{self, Reader, Writer};
+
+        let handler_checked = Arc::new(AtomicBool::new(false));
+        let handler_checked_clone = Arc::clone(&handler_checked);
+        let saw_local_title = Arc::new(AtomicBool::new(false));
+        let saw_local_title_clone = Arc::clone(&saw_local_title);
+        let saw_conn_id = Arc::new(Mutex::new(None::<u64>));
+        let saw_conn_id_clone = Arc::clone(&saw_conn_id);
+
+        api::register_menu_mapper("m3_local", move |ctx| {
+            if ctx.resource_id == "m3_local:backpack" {
+                saw_local_title_clone.store(ctx.title_nbt.is_some(), Ordering::Release);
+                Some(MappedMenu::handle_locally())
+            } else {
+                None
+            }
+        });
+        api::register_play_channel(
+            ChannelSpec::new("m3_local:ping", "1", ChannelFlow::Clientbound, true),
+            move |session, data, _reply| {
+                // Re-entrant API calls inside a Play payload handler must never deadlock.
+                assert_eq!(
+                    api::registry_id_767(
+                        session.connection_id,
+                        RegistryKind::Item,
+                        "m3_local:item"
+                    ),
+                    Some(2_345)
+                );
+                assert_eq!(
+                    api::registry_name(session.connection_id, RegistryKind::JukeboxSong, 0)
+                        .as_deref(),
+                    Some("minecraft:13")
+                );
+                let translated =
+                    api::translate_slot_767_to_777(session.connection_id, data).unwrap();
+                assert!(translated.synced);
+                assert_eq!(translated.consumed, data.len());
+                *lock_or_recover(&saw_conn_id_clone) = Some(session.connection_id);
+                handler_checked_clone.store(true, Ordering::Release);
+                PayloadAction::Handled
+            },
+        );
+
+        let server_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_port = server_listener.local_addr().unwrap().port();
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let server_thread = thread::spawn(move || {
+            let (mut sock, _) = server_listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // Handshake + LoginStart
+            assert_eq!(wire::read_frame(&mut sock, None).unwrap().0, 0x00);
+            assert_eq!(wire::read_frame(&mut sock, None).unwrap().0, 0x00);
+            let mut lf = Writer::new();
+            lf.uuid(0xAABB_CCDD_EEFF_0011_2233_4455_6677_8899);
+            lf.string("M3Tester");
+            lf.varint(0);
+            wire::write_frame(&mut sock, 0x02, &lf.data, None).unwrap();
+            assert_eq!(wire::read_frame(&mut sock, None).unwrap().0, 0x03); // LoginAck
+
+            // Send frozen menu & item registries + synced jukebox_song during Configuration.
+            let write_frozen = |s: &mut TcpStream, reg_name: &str, id: i32, entry: &str| {
+                let mut body = Writer::new();
+                body.string(reg_name);
+                body.varint(1);
+                body.varint(id);
+                body.string(entry);
+                body.varint(0);
+                let mut pkt = Writer::new();
+                pkt.string("neoforge:frozen_registry");
+                pkt.bytes(&body.data);
+                wire::write_frame(s, configuration::s2c_767::CUSTOM_PAYLOAD, &pkt.data, None)
+                    .unwrap();
+            };
+            write_frozen(&mut sock, "minecraft:menu", 42, "m3_local:backpack");
+            write_frozen(&mut sock, "minecraft:menu", 43, "m3_local:unclaimed");
+            write_frozen(&mut sock, "minecraft:item", 2_345, "m3_local:item");
+
+            let mut jukebox_reg = Writer::new();
+            jukebox_reg.string("minecraft:jukebox_song");
+            jukebox_reg.varint(1);
+            jukebox_reg.string("minecraft:13");
+            jukebox_reg.bool(false);
+            wire::write_frame(&mut sock, configuration::s2c_767::REGISTRY_DATA, &jukebox_reg.data, None)
+                .unwrap();
+
+            wire::write_frame(&mut sock, configuration::s2c_767::FINISH_CONFIGURATION, &[], None)
+                .unwrap();
+            assert_eq!(wire::read_frame(&mut sock, None).unwrap().0, 0x03); // FinishAck
+
+            // Play: trigger m3_local:ping with empty slot [0], then local menu open + slot/data/close,
+            // plus unclaimed menu open (must still emit C2S CONTAINER_CLOSE).
+            let mut ping = Writer::new();
+            ping.string("m3_local:ping");
+            ping.u8(0); // empty ItemStack
+            wire::write_frame(&mut sock, play::s2c_767::CUSTOM_PAYLOAD, &ping.data, None).unwrap();
+
+            let mut adv = Writer::new();
+            adv.varint(7);
+            adv.varint(42); // m3_local:backpack
+            write_nbt_text(&mut adv, "Local BP");
+            adv.byte_array(&[0x01, 0x02]);
+            let mut adv_pkt = Writer::new();
+            adv_pkt.string("neoforge:advanced_open_screen");
+            adv_pkt.bytes(&adv.data);
+            wire::write_frame(&mut sock, play::s2c_767::CUSTOM_PAYLOAD, &adv_pkt.data, None)
+                .unwrap();
+
+            // Send content + slot + data + close for local window 7 (must be suppressed from client).
+            let mut content = Writer::new();
+            content.u8(7);
+            content.varint(1);
+            content.varint(1);
+            content.u8(0); // slot 0 empty
+            content.u8(0); // carried empty
+            wire::write_frame(&mut sock, play::s2c_767::CONTAINER_SET_CONTENT, &content.data, None)
+                .unwrap();
+
+            let mut slot = Writer::new();
+            slot.i8(7);
+            slot.varint(2);
+            slot.i16(0);
+            slot.u8(0);
+            wire::write_frame(&mut sock, play::s2c_767::CONTAINER_SET_SLOT, &slot.data, None)
+                .unwrap();
+
+            let mut data = Writer::new();
+            data.u8(7);
+            data.i16(0);
+            data.i16(5);
+            wire::write_frame(&mut sock, play::s2c_767::CONTAINER_SET_DATA, &data.data, None)
+                .unwrap();
+
+            wire::write_frame(&mut sock, play::s2c_767::CONTAINER_CLOSE, &[7], None).unwrap();
+
+            // Send a sentinel KEEP_ALIVE so the client knows local packets were processed.
+            wire::write_frame(&mut sock, play::s2c_767::KEEP_ALIVE, &123i64.to_be_bytes(), None)
+                .unwrap();
+
+            // Unclaimed modded menu 8 must still auto-reply CONTAINER_CLOSE(8).
+            let mut unclaimed = Writer::new();
+            unclaimed.varint(8);
+            unclaimed.varint(43);
+            write_nbt_text(&mut unclaimed, "Unknown");
+            unclaimed.byte_array(&[]);
+            let mut unc_pkt = Writer::new();
+            unc_pkt.string("neoforge:advanced_open_screen");
+            unc_pkt.bytes(&unclaimed.data);
+            wire::write_frame(&mut sock, play::s2c_767::CUSTOM_PAYLOAD, &unc_pkt.data, None)
+                .unwrap();
+
+            let (c_id, c_payload) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(c_id, play::c2s_767::CONTAINER_CLOSE);
+            assert_eq!(c_payload, vec![8]);
+
+            ready_tx.send(()).unwrap();
+
+            // Expect our 4 OOB serverbound packets.
+            let mut received = Vec::new();
+            for _ in 0..4 {
+                received.push(wire::read_frame(&mut sock, None).unwrap());
+            }
+            assert_eq!(received[0].0, play::c2s_767::CUSTOM_PAYLOAD);
+            let mut pr = Reader::new(&received[0].1);
+            assert_eq!(pr.string(64).unwrap(), "m3_local:oob");
+            assert_eq!(pr.rest(), b"hi");
+            assert_eq!(received[1], (play::c2s_767::CONTAINER_CLOSE, vec![7]));
+            assert_eq!(received[2].0, crate::translate::gameplay::ids_767::serverbound::CONTAINER_BUTTON_CLICK);
+            let mut br = Reader::new(&received[2].1);
+            assert_eq!(br.varint().unwrap(), 7);
+            assert_eq!(br.varint().unwrap(), 3);
+            assert_eq!(received[3].0, crate::translate::gameplay::ids_767::serverbound::RENAME_ITEM);
+            assert_eq!(Reader::new(&received[3].1).string(64).unwrap(), "Renamed");
+        });
+
+        let proxy_addr = spawn_proxy_for_target(
+            UpstreamTarget::parse(&format!("127.0.0.1:{server_port}")).unwrap(),
+            TargetKind::Sunrise777,
+        )
+        .unwrap();
+        let mut client = TcpStream::connect(&proxy_addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let mut hs = Writer::new();
+        hs.varint(777);
+        hs.string("127.0.0.1");
+        hs.u16(25565);
+        hs.varint(2);
+        wire::write_frame(&mut client, 0x00, &hs.data, None).unwrap();
+        let mut hello = Writer::new();
+        hello.string("M3Tester");
+        hello.bytes(&[0x55; 16]);
+        wire::write_frame(&mut client, 0x00, &hello.data, None).unwrap();
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x02); // LoginFinished
+        wire::write_frame(&mut client, 0x03, &[], None).unwrap(); // LoginAck
+
+        // Answer proactive sunrise:payloads & sunrise:menu_extra queries, then wait for FinishConfig.
+        loop {
+            let (id, payload) = wire::read_frame(&mut client, None).unwrap();
+            if id == 0x01 && Reader::new(&payload).string(64).unwrap() == "sunrise:payloads" {
+                let mut offer = Writer::new();
+                offer.string("sunrise:payloads");
+                offer.bytes(&[0x01, 0x01, 0x00]);
+                wire::write_frame(&mut client, 0x02, &offer.data, None).unwrap();
+            } else if id == 0x03 {
+                wire::write_frame(&mut client, 0x03, &[], None).unwrap();
+                break;
+            }
+        }
+
+        // Client must receive KEEP_ALIVE without any OPEN_SCREEN / CONTAINER_SET_* / CONTAINER_CLOSE for window 7.
+        loop {
+            let (id, payload) = wire::read_frame(&mut client, None).unwrap();
+            assert_ne!(id, play::s2c_777::OPEN_SCREEN, "local menu must not forward OPEN_SCREEN");
+            assert_ne!(
+                id,
+                play::s2c_777::CONTAINER_SET_CONTENT,
+                "local menu content must be suppressed"
+            );
+            assert_ne!(
+                id,
+                play::s2c_777::CONTAINER_SET_SLOT,
+                "local menu slot must be suppressed"
+            );
+            assert_ne!(
+                id,
+                play::s2c_777::CONTAINER_SET_DATA,
+                "local menu data must be suppressed"
+            );
+            assert_ne!(
+                id,
+                play::s2c_777::CONTAINER_CLOSE,
+                "local menu close must be suppressed"
+            );
+            if id == play::s2c_777::KEEP_ALIVE {
+                assert_eq!(payload, 123i64.to_be_bytes());
+                break;
+            }
+        }
+
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(handler_checked.load(Ordering::Acquire));
+        assert!(saw_local_title.load(Ordering::Acquire));
+
+        let conn_id = lock_or_recover(&saw_conn_id).expect("session connection_id captured");
+        // Verify phase-control packet is refused.
+        assert!(api::send_serverbound_play_raw(
+            conn_id,
+            play::c2s_767::CONFIGURATION_ACKNOWLEDGED,
+            &[],
+        )
+        .is_err());
+        api::send_play_payload(conn_id, "m3_local:oob", b"hi").unwrap();
+        api::send_container_close(conn_id, 7).unwrap();
+        api::send_container_button_click(conn_id, 7, 3).unwrap();
+        api::send_rename_item(conn_id, "Renamed").unwrap();
+
+        server_thread.join().unwrap();
+        drop(client);
+
+        // Wait briefly for proxy session cleanup and confirm disconnected sends fail.
+        for _ in 0..50 {
+            if api::send_play_payload(conn_id, "m3_local:after", b"").is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(api::send_play_payload(conn_id, "m3_local:after", b"").is_err());
     }
 }

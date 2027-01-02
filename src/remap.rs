@@ -110,6 +110,7 @@ pub struct RemapTable {
     synced_cat_variants: Vec<String>,
     synced_frog_variants: Vec<String>,
     synced_enchantments: Vec<String>,
+    synced_jukebox_songs: Vec<String>,
 }
 
 impl RemapTable {
@@ -273,6 +274,7 @@ impl RemapTable {
             "cat_variant" => self.synced_cat_variants = entries,
             "frog_variant" => self.synced_frog_variants = entries,
             "enchantment" => self.synced_enchantments = entries,
+            "jukebox_song" => self.synced_jukebox_songs = entries,
             _ => {}
         }
     }
@@ -1201,6 +1203,164 @@ impl RemapTable {
         self.synced_enchantments.get(id as usize).map(String::as_str)
     }
 
+    /// Resolve the resource name of a jukebox song ID from Configuration `RegistryData`.
+    pub fn jukebox_song_name(&self, id: i32) -> Option<&str> {
+        if id < 0 {
+            return None;
+        }
+        self.synced_jukebox_songs.get(id as usize).map(String::as_str)
+    }
+
+    /// Resolve the resource name of a NeoForge `767` fluid ID, preferring the frozen registry.
+    pub fn fluid_resource_name(&self, fluid_id: i32) -> Option<String> {
+        if let Some(name) = self.fluid_ids.get(&fluid_id) {
+            return Some(name.clone());
+        }
+        VANILLA_FLUIDS_767
+            .get(usize::try_from(fluid_id).ok()?)
+            .map(|&s| s.to_owned())
+    }
+
+    /// Resolve a `767` numeric registry ID to its `"namespace:path"` resource identifier.
+    pub fn registry_name_767(
+        &self,
+        kind: crate::api::RegistryKind,
+        id_767: i32,
+    ) -> Option<String> {
+        use crate::api::RegistryKind;
+        match kind {
+            RegistryKind::Block => u32::try_from(id_767)
+                .ok()
+                .and_then(|id| self.block_registry_name(id).map(str::to_owned)),
+            RegistryKind::Item => self.item_resource_name(id_767),
+            RegistryKind::EntityType => self.entity_resource_name(id_767),
+            RegistryKind::Fluid => self.fluid_resource_name(id_767),
+            RegistryKind::BlockEntityType => self.block_entity_type_name(id_767),
+            RegistryKind::Menu => self.menu_resource_name(id_767),
+            RegistryKind::DataComponentType => self.data_component_type_name(id_767),
+            RegistryKind::ParticleType => self.particle_resource_name(id_767),
+            RegistryKind::SoundEvent => self.sound_resource_name(id_767),
+            RegistryKind::MobEffect => self.mob_effect_resource_name(id_767).map(str::to_owned),
+            RegistryKind::Potion => self.potion_resource_name(id_767).map(str::to_owned),
+            RegistryKind::Enchantment => self.enchantment_name(id_767).map(str::to_owned),
+            RegistryKind::JukeboxSong => self.jukebox_song_name(id_767).map(str::to_owned),
+        }
+    }
+
+    /// Resolve a `"namespace:path"` resource identifier to its `767` numeric registry ID.
+    pub fn registry_id_767_by_name(
+        &self,
+        kind: crate::api::RegistryKind,
+        resource_name: &str,
+    ) -> Option<i32> {
+        use crate::api::RegistryKind;
+        match kind {
+            RegistryKind::Block => self
+                .block_registry_ids
+                .iter()
+                .find_map(|(&id, name)| {
+                    same_resource_name(name, resource_name)
+                        .then(|| i32::try_from(id).ok())
+                        .flatten()
+                }),
+            RegistryKind::Item => find_id_by_name(&self.item_ids, resource_name).or_else(|| {
+                if !is_vanilla_id(resource_name) {
+                    return None;
+                }
+                let id_777 = vanilla_registries::vanilla_item_name_to_777(resource_name)?;
+                let id_767 = vanilla_registries::map_vanilla_item_777_to_767(id_777)?;
+                if_unreassigned(&self.item_ids, id_767, resource_name)
+            }),
+            RegistryKind::EntityType => find_id_by_name(&self.entity_ids, resource_name).or_else(
+                || {
+                    if !is_vanilla_id(resource_name) {
+                        return None;
+                    }
+                    let id_767 = vanilla_registries::vanilla_entity_name_to_767(resource_name)?;
+                    if_unreassigned(&self.entity_ids, id_767, resource_name)
+                },
+            ),
+            RegistryKind::Fluid => find_id_by_name(&self.fluid_ids, resource_name).or_else(|| {
+                if !is_vanilla_id(resource_name) {
+                    return None;
+                }
+                let id_767 = VANILLA_FLUIDS_767
+                    .iter()
+                    .position(|&name| same_resource_name(name, resource_name))?
+                    as i32;
+                if_unreassigned(&self.fluid_ids, id_767, resource_name)
+            }),
+            RegistryKind::BlockEntityType => {
+                find_id_by_name(&self.block_entity_type_ids, resource_name).or_else(|| {
+                    if !is_vanilla_id(resource_name) {
+                        return None;
+                    }
+                    let id_767 =
+                        vanilla_registries::vanilla_block_entity_type_name_to_767(resource_name)?;
+                    if_unreassigned(&self.block_entity_type_ids, id_767, resource_name)
+                })
+            }
+            RegistryKind::Menu => find_id_by_name(&self.menu_ids, resource_name).or_else(|| {
+                if !is_vanilla_id(resource_name) {
+                    return None;
+                }
+                (0..=24).find_map(|id| {
+                    let name = vanilla_registries::vanilla_menu_767_name(id)?;
+                    same_resource_name(&name, resource_name)
+                        .then(|| if_unreassigned(&self.menu_ids, id, resource_name))
+                        .flatten()
+                })
+            }),
+            RegistryKind::DataComponentType => {
+                find_id_by_name(&self.data_component_type_ids, resource_name).or_else(|| {
+                    if !is_vanilla_id(resource_name) {
+                        return None;
+                    }
+                    let id_767 =
+                        vanilla_registries::vanilla_data_component_name_to_767(resource_name)?;
+                    if_unreassigned(&self.data_component_type_ids, id_767, resource_name)
+                })
+            }
+            RegistryKind::ParticleType => find_id_by_name(&self.particle_ids, resource_name)
+                .or_else(|| {
+                    if !is_vanilla_id(resource_name) {
+                        return None;
+                    }
+                    (0..=120).find_map(|id| {
+                        let name = vanilla_registries::vanilla_particle_name_767(id)?;
+                        same_resource_name(name, resource_name)
+                            .then(|| if_unreassigned(&self.particle_ids, id, resource_name))
+                            .flatten()
+                    })
+                }),
+            RegistryKind::SoundEvent => {
+                find_id_by_name(&self.sound_ids, resource_name).or_else(|| {
+                    if !is_vanilla_id(resource_name) {
+                        return None;
+                    }
+                    (0..=1700).find_map(|id| {
+                        let name = vanilla_registries::vanilla_sound_name_767(id)?;
+                        same_resource_name(name, resource_name)
+                            .then(|| if_unreassigned(&self.sound_ids, id, resource_name))
+                            .flatten()
+                    })
+                })
+            }
+            RegistryKind::MobEffect => find_id_by_name(&self.mob_effect_ids, resource_name),
+            RegistryKind::Potion => find_id_by_name(&self.potion_ids, resource_name),
+            RegistryKind::Enchantment => self
+                .synced_enchantments
+                .iter()
+                .position(|e| same_resource_name(e, resource_name))
+                .and_then(|pos| i32::try_from(pos).ok()),
+            RegistryKind::JukeboxSong => self
+                .synced_jukebox_songs
+                .iter()
+                .position(|e| same_resource_name(e, resource_name))
+                .and_then(|pos| i32::try_from(pos).ok()),
+        }
+    }
+
     /// Resolve the resource name of a `767` `minecraft:entity_data_serializer` ID if known.
     pub fn entity_data_serializer_name(&self, id: i32) -> Option<&str> {
         self.entity_data_serializer_ids.get(&id).map(String::as_str)
@@ -1293,6 +1453,27 @@ fn same_resource_name(a: &str, b: &str) -> bool {
         strip_mc(a) == strip_mc(b)
     } else {
         a == b
+    }
+}
+
+const VANILLA_FLUIDS_767: [&str; 5] = [
+    "minecraft:empty",
+    "minecraft:flowing_water",
+    "minecraft:water",
+    "minecraft:flowing_lava",
+    "minecraft:lava",
+];
+
+fn find_id_by_name(map: &HashMap<i32, String>, resource_name: &str) -> Option<i32> {
+    map.iter()
+        .find_map(|(&id, name)| same_resource_name(name, resource_name).then_some(id))
+}
+
+fn if_unreassigned(map: &HashMap<i32, String>, id: i32, resource_name: &str) -> Option<i32> {
+    match map.get(&id) {
+        None => Some(id),
+        Some(existing) if same_resource_name(existing, resource_name) => Some(id),
+        Some(_) => None,
     }
 }
 
@@ -1816,4 +1997,80 @@ mod tests {
         );
     }
 
+    #[test]
+    fn registry_lookup_helpers_cover_frozen_vanilla_and_synced_entries() {
+        use crate::api::RegistryKind;
+        let mut remap = RemapTable::new();
+        remap.record_block_registry(1_100, "sophisticatedbackpacks:backpack".into());
+        remap.record_item(1_500, "sophisticatedbackpacks:diamond_backpack".into());
+        // Simulate reassigning vanilla stone item ID (1) to something else so fallback refuses stale ID.
+        remap.record_item(1, "othermod:not_stone".into());
+        remap.record_item(2_222, "minecraft:stone".into());
+        remap.record_fluid(5, "sophisticatedcore:xp_still".into());
+        remap.record_data_component_type(90, "sophisticatedcore:storage_uuid".into());
+        remap.record_synced_registry(
+            "minecraft:enchantment",
+            vec!["minecraft:sharpness".into()],
+        );
+        remap.record_synced_registry(
+            "minecraft:jukebox_song",
+            vec!["minecraft:13".into(), "minecraft:cat".into()],
+        );
+
+        assert_eq!(
+            remap.registry_name_767(RegistryKind::Block, 1_100).as_deref(),
+            Some("sophisticatedbackpacks:backpack")
+        );
+        assert_eq!(
+            remap.registry_id_767_by_name(RegistryKind::Block, "sophisticatedbackpacks:backpack"),
+            Some(1_100)
+        );
+        assert_eq!(
+            remap.registry_name_767(RegistryKind::Item, 1_500).as_deref(),
+            Some("sophisticatedbackpacks:diamond_backpack")
+        );
+        assert_eq!(
+            remap.registry_id_767_by_name(
+                RegistryKind::Item,
+                "sophisticatedbackpacks:diamond_backpack"
+            ),
+            Some(1_500)
+        );
+        assert_eq!(
+            remap.registry_id_767_by_name(RegistryKind::Item, "stone"),
+            Some(2_222)
+        );
+        assert_eq!(
+            remap.registry_name_767(RegistryKind::Fluid, 2).as_deref(),
+            Some("minecraft:water")
+        );
+        assert_eq!(
+            remap.registry_id_767_by_name(RegistryKind::Fluid, "minecraft:water"),
+            Some(2)
+        );
+        assert_eq!(
+            remap.registry_name_767(RegistryKind::Fluid, 5).as_deref(),
+            Some("sophisticatedcore:xp_still")
+        );
+        assert_eq!(
+            remap.registry_id_767_by_name(RegistryKind::DataComponentType, "sophisticatedcore:storage_uuid"),
+            Some(90)
+        );
+        assert_eq!(
+            remap.registry_name_767(RegistryKind::Enchantment, 0).as_deref(),
+            Some("minecraft:sharpness")
+        );
+        assert_eq!(
+            remap.registry_id_767_by_name(RegistryKind::JukeboxSong, "minecraft:cat"),
+            Some(1)
+        );
+        assert_eq!(
+            remap.registry_name_767(RegistryKind::JukeboxSong, 1).as_deref(),
+            Some("minecraft:cat")
+        );
+        assert_eq!(
+            remap.registry_name_767(RegistryKind::JukeboxSong, -1),
+            None
+        );
+    }
 }

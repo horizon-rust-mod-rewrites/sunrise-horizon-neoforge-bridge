@@ -949,25 +949,36 @@ fn translate_s2c_unfiltered(
             Ok(TranslationActions::forward_one(s2c_777::ADD_ENTITY, out))
         }
         s2c_767::CONTAINER_SET_CONTENT => {
+            let local_window = payload.first().copied().map(i32::from);
             let out = containers::translate_container_set_content_767_to_777(
                 payload,
                 &mut ctx.containers,
                 &ctx.remap,
                 registry,
             )?;
+            if local_window.is_some_and(|w| ctx.containers.is_local_container(w)) {
+                return Ok(TranslationActions::drop_packet());
+            }
             Ok(TranslationActions::forward_one(
                 s2c_777::CONTAINER_SET_CONTENT,
                 out,
             ))
         }
         s2c_767::CONTAINER_SET_SLOT => {
+            let local_window = payload.first().copied().map(|b| i32::from(b as i8));
             match containers::translate_container_set_slot_767_to_777(
                 payload,
                 &mut ctx.containers,
                 &ctx.remap,
                 registry,
             )? {
-                Some((pkt_id_777, out)) => Ok(TranslationActions::forward_one(pkt_id_777, out)),
+                Some((pkt_id_777, out)) => {
+                    if local_window.is_some_and(|w| ctx.containers.is_local_container(w)) {
+                        Ok(TranslationActions::drop_packet())
+                    } else {
+                        Ok(TranslationActions::forward_one(pkt_id_777, out))
+                    }
+                }
                 None => Ok(TranslationActions::drop_packet()),
             }
         }
@@ -1023,6 +1034,13 @@ fn translate_s2c_unfiltered(
                     handle_neoforge_advanced_open_screen(data, ctx, registry)
                 }
                 "neoforge:advanced_container_set_data" => {
+                    if data
+                        .first()
+                        .copied()
+                        .is_some_and(|w| ctx.containers.is_local_container(i32::from(w)))
+                    {
+                        return Ok(TranslationActions::drop_packet());
+                    }
                     handle_neoforge_advanced_container_set_data(
                         data,
                         ctx.menu_extra_revision,
@@ -1211,7 +1229,11 @@ fn translate_s2c_unfiltered(
         s2c_767::CONTAINER_CLOSE => {
             let mut r = Reader::new(payload);
             let window_id = r.u8()?;
+            let was_local = ctx.containers.is_local_container(i32::from(window_id));
             ctx.containers.close_container(i32::from(window_id));
+            if was_local {
+                return Ok(TranslationActions::drop_packet());
+            }
             let mut w = Writer::with_capacity(2);
             w.varint(i32::from(window_id));
             Ok(TranslationActions::forward_one(
@@ -1224,6 +1246,9 @@ fn translate_s2c_unfiltered(
             let window_id = r.u8()?;
             let property = r.i16()?;
             let value = r.i16()?;
+            if ctx.containers.is_local_container(i32::from(window_id)) {
+                return Ok(TranslationActions::drop_packet());
+            }
             let mut w = Writer::with_capacity(6);
             w.varint(i32::from(window_id));
             w.i16(property);
@@ -1387,6 +1412,10 @@ fn translate_s2c_unfiltered(
                 } => {
                     ctx.containers.open_container(container_id);
                     Ok(TranslationActions::forward_one(s2c_777::OPEN_SCREEN, out))
+                }
+                containers::OpenScreenOutcome::HandledLocally { container_id } => {
+                    ctx.containers.open_local_container(container_id);
+                    Ok(TranslationActions::drop_packet())
                 }
                 containers::OpenScreenOutcome::Unsupported { container_id } => {
                     ctx.containers.reject_container(container_id);
@@ -1758,10 +1787,15 @@ fn handle_neoforge_advanced_open_screen(
         menu_767,
         window_id,
         Some(&extra),
+        Some(&title_bytes),
         Some(&ctx.session),
         &ctx.remap,
         registry,
     ) {
+        if mapped.handle_locally {
+            ctx.containers.open_local_container(window_id);
+            return Ok(TranslationActions::drop_packet());
+        }
         ctx.containers.open_container(window_id);
         let mut w = Writer::with_capacity(title_bytes.len() + 10);
         w.varint(window_id);

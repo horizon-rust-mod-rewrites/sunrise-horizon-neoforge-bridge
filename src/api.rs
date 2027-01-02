@@ -402,6 +402,8 @@ pub struct MenuMapContext<'a> {
     pub container_id: i32,
     /// Optional extra payload bytes from `neoforge:advanced_open_screen` (`None` for vanilla `OPEN_SCREEN`).
     pub extra_data: Option<&'a [u8]>,
+    /// Optional unnamed-root `777` network NBT `Component` bytes of the screen title.
+    pub title_nbt: Option<&'a [u8]>,
     /// Active session metadata when invoked during Play packet translation.
     pub session: Option<&'a SessionInfo>,
 }
@@ -410,10 +412,13 @@ pub struct MenuMapContext<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MappedMenu {
-    /// Target `777` `minecraft:menu` ID.
+    /// Target `777` `minecraft:menu` ID (unused when `handle_locally` is `true`).
     pub menu_id_777: i32,
     /// Optional plain-text title replacing the server-supplied screen title.
     pub title_override: Option<String>,
+    /// When `true`, claim this `window_id` for a mod-owned custom screen without forwarding
+    /// vanilla `OPEN_SCREEN` or auto-sending C2S `CONTAINER_CLOSE`.
+    pub handle_locally: bool,
 }
 
 impl MappedMenu {
@@ -422,6 +427,16 @@ impl MappedMenu {
         Self {
             menu_id_777,
             title_override: None,
+            handle_locally: false,
+        }
+    }
+
+    /// Claim this menu window for local handling by a mod-owned custom screen.
+    pub fn handle_locally() -> Self {
+        Self {
+            menu_id_777: -1,
+            title_override: None,
+            handle_locally: true,
         }
     }
 
@@ -430,6 +445,37 @@ impl MappedMenu {
         self.title_override = Some(title.into());
         self
     }
+}
+
+/// Built-in or dynamically synced `767` registry categories exposed to read-only session lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RegistryKind {
+    Block,
+    Item,
+    EntityType,
+    Fluid,
+    BlockEntityType,
+    Menu,
+    DataComponentType,
+    ParticleType,
+    SoundEvent,
+    MobEffect,
+    Potion,
+    Enchantment,
+    JukeboxSong,
+}
+
+/// Result of translating a single `ItemStack` slot between `767` and `777`/`779` wire formats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TranslatedSlotBytes {
+    /// Encoded destination slot bytes.
+    pub bytes: Vec<u8>,
+    /// Number of bytes consumed from the input buffer.
+    pub consumed: usize,
+    /// `true` when the input buffer remained aligned at the next slot boundary.
+    pub synced: bool,
 }
 
 /// A single encoded Sunrise `26.3` (`777`) `SynchedEntityData` entry.
@@ -733,7 +779,7 @@ pub(crate) struct ItemMapResolution {
 
 /// Thread-safe registry holding all registered channels, mappers, decoder hooks,
 /// fallback providers, server matchers, and session lifecycle hooks.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct BridgeRegistry {
     login_query_handlers: BTreeMap<String, Vec<LoginQueryHandler>>,
     fallback_login_query_handlers: BTreeMap<String, Vec<LoginQueryHandler>>,
@@ -1790,10 +1836,27 @@ fn run_filters_multi(
     FilteredPackets { packets, replies }
 }
 
-static REGISTRY: OnceLock<RwLock<BridgeRegistry>> = OnceLock::new();
+static REGISTRY: OnceLock<RwLock<Arc<BridgeRegistry>>> = OnceLock::new();
 
-pub(crate) fn global_registry() -> &'static RwLock<BridgeRegistry> {
-    REGISTRY.get_or_init(|| RwLock::new(BridgeRegistry::new()))
+fn registry_lock() -> &'static RwLock<Arc<BridgeRegistry>> {
+    REGISTRY.get_or_init(|| RwLock::new(Arc::new(BridgeRegistry::new())))
+}
+
+/// Return a lock-free snapshot of the current global [`BridgeRegistry`].
+///
+/// Cloning the outer `Arc` lets packet pumps and hook dispatch run without holding
+/// the registry `RwLock`, preventing re-entrant deadlocks if a hook invokes bridge APIs.
+pub(crate) fn global_registry_snapshot() -> Arc<BridgeRegistry> {
+    match registry_lock().read() {
+        Ok(guard) => Arc::clone(&guard),
+        Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+    }
+}
+
+fn with_registry_mut(f: impl FnOnce(&mut BridgeRegistry)) {
+    if let Ok(mut guard) = registry_lock().write() {
+        f(Arc::make_mut(&mut guard));
+    }
 }
 
 /// Register a Login-phase custom query (`ClientboundCustomQueryPacket`, `0x04`) handler
@@ -1807,9 +1870,9 @@ pub fn register_login_query_handler<F>(channel: impl Into<String>, handler: F)
 where
     F: Fn(&SessionInfo, &[u8]) -> LoginQueryResponse + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_login_query_handler(channel.into(), Arc::new(handler));
-    }
+    });
 }
 
 /// Register a fallback Login-phase custom query (`0x04`) handler for a specific channel
@@ -1819,9 +1882,9 @@ pub fn register_fallback_login_query_handler<F>(channel: impl Into<String>, hand
 where
     F: Fn(&SessionInfo, &[u8]) -> LoginQueryResponse + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_login_query_handler(channel.into(), Arc::new(handler));
-    }
+    });
 }
 
 /// Register a NeoForge Configuration-phase custom channel and its payload handler.
@@ -1829,9 +1892,9 @@ pub fn register_config_channel<F>(spec: ChannelSpec, handler: F)
 where
     F: Fn(&SessionInfo, &[u8], &mut PayloadReply) -> PayloadAction + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_config_channel(spec, Arc::new(handler));
-    }
+    });
 }
 
 /// Register a NeoForge Play-phase custom channel and its payload handler.
@@ -1839,9 +1902,9 @@ pub fn register_play_channel<F>(spec: ChannelSpec, handler: F)
 where
     F: Fn(&SessionInfo, &[u8], &mut PayloadReply) -> PayloadAction + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_play_channel(spec, Arc::new(handler));
-    }
+    });
 }
 
 /// Register a filter for one clientbound vanilla Play packet, by its 1.21.1 (767) packet ID.
@@ -1857,9 +1920,9 @@ pub fn register_clientbound_play_filter<F>(packet_id: i32, filter: F)
 where
     F: Fn(&SessionInfo, &[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_clientbound_play_filter(packet_id, Arc::new(filter));
-    }
+    });
 }
 
 /// Register a 1-to-many filter for one clientbound vanilla Play packet (`767` ID).
@@ -1872,9 +1935,9 @@ pub fn register_clientbound_play_packet_filter<F>(packet_id: i32, filter: F)
 where
     F: Fn(&SessionInfo, &[u8]) -> FilterAction + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_clientbound_play_packet_filter(packet_id, Arc::new(filter));
-    }
+    });
 }
 
 /// Register a filter for one serverbound vanilla Play packet, by its 1.21.1 (767) packet ID.
@@ -1886,9 +1949,9 @@ pub fn register_serverbound_play_filter<F>(packet_id: i32, filter: F)
 where
     F: Fn(&SessionInfo, &[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_serverbound_play_filter(packet_id, Arc::new(filter));
-    }
+    });
 }
 
 /// Register a 1-to-many filter for one serverbound vanilla Play packet (`767` ID).
@@ -1899,9 +1962,9 @@ pub fn register_serverbound_play_packet_filter<F>(packet_id: i32, filter: F)
 where
     F: Fn(&SessionInfo, &[u8]) -> FilterAction + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_serverbound_play_packet_filter(packet_id, Arc::new(filter));
-    }
+    });
 }
 
 /// Register a namespace-scoped block mapper (`"namespace:block"` -> Sunrise 26.3 block state ID).
@@ -1909,9 +1972,9 @@ pub fn register_block_mapper<F>(namespace: impl Into<String>, mapper: F)
 where
     F: Fn(&str) -> Option<u32> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_block_mapper(namespace.into(), Arc::new(mapper));
-    }
+    });
 }
 
 /// Register a namespace-scoped contextual block mapper receiving [`BlockMapContext`].
@@ -1919,9 +1982,9 @@ pub fn register_contextual_block_mapper<F>(namespace: impl Into<String>, mapper:
 where
     F: Fn(&BlockMapContext<'_>) -> Option<u32> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_contextual_block_mapper(namespace.into(), Arc::new(mapper));
-    }
+    });
 }
 
 /// Register a namespace-scoped block state counter (`"namespace:block"` -> number of block states
@@ -1934,9 +1997,9 @@ pub fn register_block_state_counter<F>(namespace: impl Into<String>, counter: F)
 where
     F: Fn(&str) -> Option<u32> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_block_state_counter(namespace.into(), Arc::new(counter));
-    }
+    });
 }
 
 /// Register a namespace-scoped block-state property schema provider used to compute state counts
@@ -1945,9 +2008,9 @@ pub fn register_block_state_schema<F>(namespace: impl Into<String>, provider: F)
 where
     F: Fn(&str) -> Option<Vec<BlockStatePropertyDef>> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_block_state_schema(namespace.into(), Arc::new(provider));
-    }
+    });
 }
 
 /// Register a fallback block-state property schema provider.
@@ -1955,9 +2018,9 @@ pub fn register_fallback_block_state_schema<F>(provider: F)
 where
     F: Fn(&str) -> Option<Vec<BlockStatePropertyDef>> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_block_state_schema(Arc::new(provider));
-    }
+    });
 }
 
 /// Register a namespace-scoped resolver converting `(resource_id, state_offset)` into
@@ -1966,9 +2029,9 @@ pub fn register_block_state_property_resolver<F>(namespace: impl Into<String>, r
 where
     F: Fn(&str, u32) -> Option<Vec<(String, String)>> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_block_state_property_resolver(namespace.into(), Arc::new(resolver));
-    }
+    });
 }
 
 /// Register a fallback resolver converting `(resource_id, state_offset)` into
@@ -1977,9 +2040,9 @@ pub fn register_fallback_block_state_property_resolver<F>(resolver: F)
 where
     F: Fn(&str, u32) -> Option<Vec<(String, String)>> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_block_state_property_resolver(Arc::new(resolver));
-    }
+    });
 }
 
 /// Register a namespace-scoped block-entity NBT translator invoked for `BLOCK_ENTITY_DATA`
@@ -1988,9 +2051,9 @@ pub fn register_block_entity_translator<F>(namespace: impl Into<String>, transla
 where
     F: Fn(&BlockEntityContext<'_>) -> Option<TranslatedBlockEntity> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_block_entity_translator(namespace.into(), Arc::new(translator));
-    }
+    });
 }
 
 /// Register a fallback block-entity NBT translator invoked only when no vanilla mapping or
@@ -1999,9 +2062,9 @@ pub fn register_fallback_block_entity_translator<F>(translator: F)
 where
     F: Fn(&BlockEntityContext<'_>) -> Option<TranslatedBlockEntity> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_block_entity_translator(Arc::new(translator));
-    }
+    });
 }
 
 /// Register a namespace-scoped menu mapper invoked for `OPEN_SCREEN` and
@@ -2010,9 +2073,9 @@ pub fn register_menu_mapper<F>(namespace: impl Into<String>, mapper: F)
 where
     F: Fn(&MenuMapContext<'_>) -> Option<MappedMenu> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_menu_mapper(namespace.into(), Arc::new(mapper));
-    }
+    });
 }
 
 /// Register a fallback menu mapper invoked only when no vanilla mapping or namespace-scoped
@@ -2021,9 +2084,9 @@ pub fn register_fallback_menu_mapper<F>(mapper: F)
 where
     F: Fn(&MenuMapContext<'_>) -> Option<MappedMenu> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_menu_mapper(Arc::new(mapper));
-    }
+    });
 }
 
 /// Register a namespace-scoped `1.21.1` `EntityDataSerializers` decoder/skipper hook so modded
@@ -2032,9 +2095,9 @@ pub fn register_entity_data_serializer_decoder<F>(namespace: impl Into<String>, 
 where
     F: Fn(&str, &[u8]) -> Option<DecodedEntityDataSerializer> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_entity_data_serializer_decoder(namespace.into(), Arc::new(decoder));
-    }
+    });
 }
 
 /// Register a fallback `1.21.1` `EntityDataSerializers` decoder/skipper hook.
@@ -2042,9 +2105,9 @@ pub fn register_fallback_entity_data_serializer_decoder<F>(decoder: F)
 where
     F: Fn(&str, &[u8]) -> Option<DecodedEntityDataSerializer> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_entity_data_serializer_decoder(Arc::new(decoder));
-    }
+    });
 }
 
 /// Register a namespace-scoped typed `SET_ENTITY_DATA` metadata translator hook.
@@ -2052,9 +2115,9 @@ pub fn register_entity_metadata_translator<F>(namespace: impl Into<String>, tran
 where
     F: Fn(&EntityMetadataContext<'_>) -> EntityMetadataAction + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_entity_metadata_translator(namespace.into(), Arc::new(translator));
-    }
+    });
 }
 
 /// Register a fallback typed `SET_ENTITY_DATA` metadata translator hook.
@@ -2062,9 +2125,9 @@ pub fn register_fallback_entity_metadata_translator<F>(translator: F)
 where
     F: Fn(&EntityMetadataContext<'_>) -> EntityMetadataAction + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_entity_metadata_translator(Arc::new(translator));
-    }
+    });
 }
 
 /// Register a namespace-scoped item mapper (`"namespace:item"` -> Sunrise 26.3 item ID).
@@ -2072,9 +2135,9 @@ pub fn register_item_mapper<F>(namespace: impl Into<String>, mapper: F)
 where
     F: Fn(&str) -> Option<i32> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_item_mapper(namespace.into(), Arc::new(mapper));
-    }
+    });
 }
 
 /// Register a namespace-scoped extended item mapper returning [`MappedItem`].
@@ -2082,9 +2145,9 @@ pub fn register_extended_item_mapper<F>(namespace: impl Into<String>, mapper: F)
 where
     F: Fn(&str) -> Option<MappedItem> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_extended_item_mapper(namespace.into(), Arc::new(mapper));
-    }
+    });
 }
 
 /// Register a namespace-scoped entity mapper (`"namespace:entity"` -> Sunrise 26.3 entity type ID).
@@ -2092,9 +2155,9 @@ pub fn register_entity_mapper<F>(namespace: impl Into<String>, mapper: F)
 where
     F: Fn(&str) -> Option<i32> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_entity_mapper(namespace.into(), Arc::new(mapper));
-    }
+    });
 }
 
 /// Register a namespace-scoped contextual entity mapper receiving [`EntityMapContext`].
@@ -2102,9 +2165,9 @@ pub fn register_contextual_entity_mapper<F>(namespace: impl Into<String>, mapper
 where
     F: Fn(&EntityMapContext<'_>) -> Option<i32> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_contextual_entity_mapper(namespace.into(), Arc::new(mapper));
-    }
+    });
 }
 
 /// Register a namespace-scoped `1.21.1` data-component decoder/skipper hook.
@@ -2112,9 +2175,9 @@ pub fn register_data_component_decoder<F>(namespace: impl Into<String>, decoder:
 where
     F: Fn(&str, &[u8]) -> Option<DecodedComponent> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_data_component_decoder(namespace.into(), Arc::new(decoder));
-    }
+    });
 }
 
 /// Register a fallback `1.21.1` data-component decoder/skipper hook.
@@ -2122,9 +2185,9 @@ pub fn register_fallback_data_component_decoder<F>(decoder: F)
 where
     F: Fn(&str, &[u8]) -> Option<DecodedComponent> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_data_component_decoder(Arc::new(decoder));
-    }
+    });
 }
 
 /// Register a namespace-scoped `1.21.1` particle-option decoder/skipper hook.
@@ -2132,9 +2195,9 @@ pub fn register_particle_option_decoder<F>(namespace: impl Into<String>, decoder
 where
     F: Fn(&str, &[u8]) -> Option<DecodedParticle> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_particle_option_decoder(namespace.into(), Arc::new(decoder));
-    }
+    });
 }
 
 /// Register a fallback `1.21.1` particle-option decoder/skipper hook.
@@ -2142,9 +2205,9 @@ pub fn register_fallback_particle_option_decoder<F>(decoder: F)
 where
     F: Fn(&str, &[u8]) -> Option<DecodedParticle> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_particle_option_decoder(Arc::new(decoder));
-    }
+    });
 }
 
 /// Register a namespace-scoped `1.21.1` Brigadier command-argument property skipper hook.
@@ -2152,9 +2215,9 @@ pub fn register_command_argument_skipper<F>(namespace: impl Into<String>, skippe
 where
     F: Fn(&str, &[u8]) -> Option<usize> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_command_argument_skipper(namespace.into(), Arc::new(skipper));
-    }
+    });
 }
 
 /// Register a fallback `1.21.1` Brigadier command-argument property skipper hook.
@@ -2162,9 +2225,9 @@ pub fn register_fallback_command_argument_skipper<F>(skipper: F)
 where
     F: Fn(&str, &[u8]) -> Option<usize> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_command_argument_skipper(Arc::new(skipper));
-    }
+    });
 }
 
 /// Register a namespace-scoped resolver controlling C2S `INTERACT` vs `INTERACT_AT` emission.
@@ -2172,9 +2235,9 @@ pub fn register_entity_interact_mode<F>(namespace: impl Into<String>, resolver: 
 where
     F: Fn(&str) -> Option<EntityInteractMode> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_entity_interact_mode(namespace.into(), Arc::new(resolver));
-    }
+    });
 }
 
 /// Register a fallback resolver controlling C2S `INTERACT` vs `INTERACT_AT` emission.
@@ -2182,9 +2245,9 @@ pub fn register_fallback_entity_interact_mode<F>(resolver: F)
 where
     F: Fn(&str) -> Option<EntityInteractMode> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_entity_interact_mode(Arc::new(resolver));
-    }
+    });
 }
 
 /// Register a fallback channel probe provider invoked when a server rejects NeoForge
@@ -2193,9 +2256,9 @@ pub fn register_channel_probe_provider<F>(provider: F)
 where
     F: Fn(&ChannelProbeContext) -> Vec<ChannelSpec> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_channel_probe_provider(Arc::new(provider));
-    }
+    });
 }
 
 /// Register a fallback block mapper invoked only when no namespace-specific mapper claims
@@ -2204,9 +2267,9 @@ pub fn register_fallback_block_mapper<F>(mapper: F)
 where
     F: Fn(&str) -> Option<u32> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_block_mapper(Arc::new(mapper));
-    }
+    });
 }
 
 /// Register a fallback contextual block mapper receiving [`BlockMapContext`].
@@ -2214,9 +2277,9 @@ pub fn register_fallback_contextual_block_mapper<F>(mapper: F)
 where
     F: Fn(&BlockMapContext<'_>) -> Option<u32> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_contextual_block_mapper(Arc::new(mapper));
-    }
+    });
 }
 
 /// Register a fallback item mapper invoked only when no namespace-specific mapper claims
@@ -2225,9 +2288,9 @@ pub fn register_fallback_item_mapper<F>(mapper: F)
 where
     F: Fn(&str) -> Option<i32> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_item_mapper(Arc::new(mapper));
-    }
+    });
 }
 
 /// Register a fallback extended item mapper returning [`MappedItem`].
@@ -2235,9 +2298,9 @@ pub fn register_fallback_extended_item_mapper<F>(mapper: F)
 where
     F: Fn(&str) -> Option<MappedItem> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_extended_item_mapper(Arc::new(mapper));
-    }
+    });
 }
 
 /// Register a fallback entity mapper invoked only when no namespace-specific mapper claims
@@ -2246,9 +2309,9 @@ pub fn register_fallback_entity_mapper<F>(mapper: F)
 where
     F: Fn(&str) -> Option<i32> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_entity_mapper(Arc::new(mapper));
-    }
+    });
 }
 
 /// Register a fallback contextual entity mapper receiving [`EntityMapContext`].
@@ -2256,9 +2319,9 @@ pub fn register_fallback_contextual_entity_mapper<F>(mapper: F)
 where
     F: Fn(&EntityMapContext<'_>) -> Option<i32> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_fallback_contextual_entity_mapper(Arc::new(mapper));
-    }
+    });
 }
 
 /// Register session lifecycle callbacks fired when a bridged NeoForge session connects
@@ -2268,9 +2331,9 @@ where
     C: Fn(&SessionInfo) + Send + Sync + 'static,
     D: Fn(&SessionInfo) + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_session_hooks(Arc::new(on_connect), Arc::new(on_disconnect));
-    }
+    });
 }
 
 /// Register a callback fired whenever the server sends Play `RESPAWN` (after translation
@@ -2282,9 +2345,9 @@ pub fn register_session_respawn_hook<F>(hook: F)
 where
     F: Fn(&SessionInfo) + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_session_respawn_hook(Arc::new(hook));
-    }
+    });
 }
 
 /// Register a callback fired whenever the server sends Play `START_CONFIGURATION` (reconfigure).
@@ -2294,9 +2357,9 @@ pub fn register_session_reconfigure_hook<F>(hook: F)
 where
     F: Fn(&SessionInfo) + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_session_reconfigure_hook(Arc::new(hook));
-    }
+    });
 }
 
 /// Register a bundle of optional session lifecycle hooks (`on_connect`, `on_disconnect`,
@@ -2304,9 +2367,9 @@ where
 ///
 /// All lifecycle callbacks run outside the registry and translator locks.
 pub fn register_session_lifecycle_hooks(hooks: SessionLifecycleHooks) {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_session_lifecycle_hooks(hooks);
-    }
+    });
 }
 
 /// Register a custom server address matcher. Return `Some("host:port")` to intercept
@@ -2315,9 +2378,9 @@ pub fn register_server_matcher<F>(matcher: F)
 where
     F: Fn(&str) -> Option<String> + Send + Sync + 'static,
 {
-    if let Ok(mut guard) = global_registry().write() {
+    with_registry_mut(|guard| {
         guard.register_server_matcher(Arc::new(matcher));
-    }
+    });
 }
 
 /// Load a Sunrise prepared `registries.json` file (or directory containing `registries.json`),
@@ -2356,6 +2419,143 @@ pub fn load_horizon_registries_json(path: &Path) -> Result<RegistrySyncReport, S
 /// static tables for the active target, log any drift, and install runtime ID overrides.
 pub fn load_horizon_registries_json_str(json: &str) -> Result<RegistrySyncReport, String> {
     load_sunrise_registries_json_str(json)
+}
+
+/// Snapshot metadata for all currently active bridged sessions in Play phase.
+pub fn active_sessions() -> Vec<SessionInfo> {
+    crate::proxy::active_sessions()
+}
+
+/// Return the `connection_id` of the most recently entered active Play session, if any.
+pub fn active_connection_id() -> Option<u64> {
+    crate::proxy::active_connection_id()
+}
+
+/// Queue an out-of-band serverbound Play `CUSTOM_PAYLOAD` (`767` `0x12`) on `connection_id`.
+///
+/// Fails if the session does not exist, has disconnected, or is not currently in Play phase.
+pub fn send_play_payload(connection_id: u64, channel: &str, data: &[u8]) -> Result<(), String> {
+    let mut w = crate::wire::Writer::with_capacity(channel.len() + data.len() + 5);
+    w.string(channel);
+    w.bytes(data);
+    crate::proxy::send_serverbound_play_raw(
+        connection_id,
+        crate::translate::play::c2s_767::CUSTOM_PAYLOAD,
+        &w.data,
+    )
+}
+
+/// Queue an out-of-band serverbound Play `CUSTOM_PAYLOAD` (`767` `0x12`) on the active Play session.
+pub fn send_play_payload_active(channel: &str, data: &[u8]) -> Result<(), String> {
+    let conn_id =
+        active_connection_id().ok_or_else(|| "no active bridged Play session".to_owned())?;
+    send_play_payload(conn_id, channel, data)
+}
+
+/// Queue a raw serverbound Play packet (`767` packet ID and wire payload) on `connection_id`.
+///
+/// Rejects negative packet IDs and phase-control `CONFIGURATION_ACKNOWLEDGED` (`0x0C`).
+pub fn send_serverbound_play_raw(
+    connection_id: u64,
+    packet_id_767: i32,
+    payload_767: &[u8],
+) -> Result<(), String> {
+    crate::proxy::send_serverbound_play_raw(connection_id, packet_id_767, payload_767)
+}
+
+/// Queue a serverbound `CONTAINER_CLOSE` (`767` `0x0F`) and evict `container_id` from the shadow cache.
+pub fn send_container_close(connection_id: u64, container_id: i32) -> Result<(), String> {
+    send_serverbound_play_raw(
+        connection_id,
+        crate::translate::play::c2s_767::CONTAINER_CLOSE,
+        &[container_id as u8],
+    )
+}
+
+/// Queue a serverbound `CONTAINER_BUTTON_CLICK` (`767` `0x0D`) for a mod-owned custom screen.
+pub fn send_container_button_click(
+    connection_id: u64,
+    container_id: i32,
+    button_id: i32,
+) -> Result<(), String> {
+    let mut w = crate::wire::Writer::with_capacity(10);
+    w.varint(container_id);
+    w.varint(button_id);
+    send_serverbound_play_raw(
+        connection_id,
+        crate::translate::gameplay::ids_767::serverbound::CONTAINER_BUTTON_CLICK,
+        &w.data,
+    )
+}
+
+/// Queue a serverbound `RENAME_ITEM` (`767` `0x2A`) packet for an anvil-like custom screen.
+pub fn send_rename_item(connection_id: u64, name: &str) -> Result<(), String> {
+    let mut w = crate::wire::Writer::with_capacity(name.len() + 5);
+    w.string(name);
+    send_serverbound_play_raw(
+        connection_id,
+        crate::translate::gameplay::ids_767::serverbound::RENAME_ITEM,
+        &w.data,
+    )
+}
+
+/// Resolve a `767` numeric registry ID to its `"namespace:path"` resource identifier using the
+/// session's `RemapTable` snapshot (`neoforge:frozen_registry` + `RegistryData` + vanilla tables).
+pub fn registry_name(connection_id: u64, kind: RegistryKind, id_767: i32) -> Option<String> {
+    let remap = crate::proxy::session_remap_snapshot(connection_id)?;
+    remap.registry_name_767(kind, id_767)
+}
+
+/// Resolve a `"namespace:path"` resource identifier to its `767` numeric registry ID using the
+/// session's `RemapTable` snapshot.
+pub fn registry_id_767(
+    connection_id: u64,
+    kind: RegistryKind,
+    resource_name: &str,
+) -> Option<i32> {
+    let remap = crate::proxy::session_remap_snapshot(connection_id)?;
+    remap.registry_id_767_by_name(kind, resource_name)
+}
+
+/// Translate one MC `1.21.1` (`767`) `ItemStack.OPTIONAL_STREAM_CODEC` slot into the active target
+/// (`777`/`779`) wire format using the session's `RemapTable` snapshot and registered hooks.
+pub fn translate_slot_767_to_777(
+    connection_id: u64,
+    raw_767: &[u8],
+) -> Result<TranslatedSlotBytes, String> {
+    let remap = crate::proxy::session_remap_snapshot(connection_id)
+        .ok_or_else(|| format!("unknown bridged connection_id {connection_id}"))?;
+    let registry = global_registry_snapshot();
+    let mut r = crate::wire::Reader::new(raw_767);
+    let mut w = crate::wire::Writer::with_capacity(raw_767.len() + 8);
+    let synced =
+        crate::translate::item::translate_slot_767_to_777(&mut r, &mut w, &remap, &registry)
+            .map_err(|e| e.to_string())?;
+    Ok(TranslatedSlotBytes {
+        bytes: w.data,
+        consumed: r.position(),
+        synced,
+    })
+}
+
+/// Translate one Sunrise `777` / Horizon `779` `DelimitedSlot` into MC `1.21.1` (`767`) wire format
+/// using the session's `RemapTable` snapshot and registered hooks.
+pub fn translate_delimited_slot_777_to_767(
+    connection_id: u64,
+    raw_777_delimited: &[u8],
+) -> Result<TranslatedSlotBytes, String> {
+    let remap = crate::proxy::session_remap_snapshot(connection_id)
+        .ok_or_else(|| format!("unknown bridged connection_id {connection_id}"))?;
+    let registry = global_registry_snapshot();
+    let mut r = crate::wire::Reader::new(raw_777_delimited);
+    let mut w = crate::wire::Writer::with_capacity(raw_777_delimited.len() + 8);
+    crate::translate::item::translate_delimited_slot_777_to_767(&mut r, &mut w, &remap, &registry)
+        .map_err(|e| e.to_string())?;
+    Ok(TranslatedSlotBytes {
+        bytes: w.data,
+        consumed: r.position(),
+        synced: true,
+    })
 }
 
 #[cfg(test)]
@@ -2669,6 +2869,7 @@ mod tests {
             menu_id_767: 30,
             container_id: 4,
             extra_data: Some(&[1, 2]),
+            title_nbt: None,
             session: None,
         };
         assert_eq!(

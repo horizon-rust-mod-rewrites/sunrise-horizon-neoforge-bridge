@@ -43,6 +43,7 @@ const MAX_RECENT_REMOVED_SLOTS: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenScreenOutcome {
     Forward { container_id: i32, payload: Vec<u8> },
+    HandledLocally { container_id: i32 },
     Unsupported { container_id: i32 },
 }
 
@@ -126,6 +127,7 @@ pub struct ContainerShadowCache {
     carried_item: CachedSlot,
     open_container_id: Option<i32>,
     rejected_containers: HashSet<i32>,
+    local_containers: HashSet<i32>,
     recent_removed_slots: VecDeque<CachedSlot>,
 }
 
@@ -140,6 +142,7 @@ impl ContainerShadowCache {
         self.carried_item = CachedSlot::empty();
         self.open_container_id = None;
         self.rejected_containers.clear();
+        self.local_containers.clear();
         self.recent_removed_slots.clear();
     }
 
@@ -174,12 +177,26 @@ impl ContainerShadowCache {
     /// Record that `container_id` is now open, evicting any previously open non-zero container.
     pub fn open_container(&mut self, container_id: i32) {
         self.rejected_containers.remove(&container_id);
+        self.local_containers.remove(&container_id);
         if let Some(prev) = self.open_container_id {
             if prev != container_id && prev != 0 {
                 self.close_container(prev);
             }
         }
         self.open_container_id = (container_id > 0).then_some(container_id);
+    }
+
+    /// Record that `container_id` is claimed locally by a mod-owned custom screen.
+    pub fn open_local_container(&mut self, container_id: i32) {
+        self.open_container(container_id);
+        if container_id > 0 {
+            self.local_containers.insert(container_id);
+        }
+    }
+
+    /// Return `true` if `container_id` is currently owned locally by a mod custom screen.
+    pub fn is_local_container(&self, container_id: i32) -> bool {
+        container_id > 0 && self.local_containers.contains(&container_id)
     }
 
     /// Evict both the previously open container and `container_id`, and ignore subsequent
@@ -208,6 +225,7 @@ impl ContainerShadowCache {
             self.open_container_id = None;
         }
         self.rejected_containers.remove(&container_id);
+        self.local_containers.remove(&container_id);
         self.carried_item = CachedSlot::empty();
     }
 
@@ -785,6 +803,7 @@ pub(crate) fn resolve_menu_767_to_777(
     menu_767: i32,
     container_id: i32,
     extra_data: Option<&[u8]>,
+    title_nbt: Option<&[u8]>,
     session: Option<&SessionInfo>,
     remap: &RemapTable,
     registry: &BridgeRegistry,
@@ -797,15 +816,21 @@ pub(crate) fn resolve_menu_767_to_777(
         menu_id_767: menu_767,
         container_id,
         extra_data,
+        title_nbt,
         session,
     };
-    if let Some(mapped) = registry.map_menu_namespace(&ctx).filter(|m| m.menu_id_777 >= 0) {
+    if let Some(mapped) = registry
+        .map_menu_namespace(&ctx)
+        .filter(|m| m.handle_locally || m.menu_id_777 >= 0)
+    {
         return Some(mapped);
     }
     if let Some(menu_777) = remap.remap_menu(menu_767).filter(|&m| m >= 0) {
         return Some(MappedMenu::new(menu_777));
     }
-    registry.map_menu_fallback(&ctx).filter(|m| m.menu_id_777 >= 0)
+    registry
+        .map_menu_fallback(&ctx)
+        .filter(|m| m.handle_locally || m.menu_id_777 >= 0)
 }
 
 /// Translate `OpenScreen` (`767` `0x33` -> `777` `60`) with session context and
@@ -819,9 +844,17 @@ pub fn translate_open_screen_767_to_777_with_context(
     let mut r = Reader::new(payload);
     let container_id = r.varint()?;
     let menu_767 = r.varint()?;
-    let Some(mapped) =
-        resolve_menu_767_to_777(menu_767, container_id, None, session, remap, registry)
-    else {
+    let mut title_out = Writer::new();
+    text::translate_text_component_767_to_777(&mut r, &mut title_out)?;
+    let Some(mapped) = resolve_menu_767_to_777(
+        menu_767,
+        container_id,
+        None,
+        Some(&title_out.data),
+        session,
+        remap,
+        registry,
+    ) else {
         diag::warn_once(
             "unsupported_menu",
             &format!("menu_{menu_767}"),
@@ -832,15 +865,17 @@ pub fn translate_open_screen_767_to_777_with_context(
         return Ok(OpenScreenOutcome::Unsupported { container_id });
     };
 
-    let mut w = Writer::with_capacity(payload.len() + 8);
+    if mapped.handle_locally {
+        return Ok(OpenScreenOutcome::HandledLocally { container_id });
+    }
+
+    let mut w = Writer::with_capacity(title_out.data.len() + 10);
     w.varint(container_id);
     w.varint(mapped.menu_id_777);
     if let Some(title_override) = mapped.title_override {
-        let mut ignored = Writer::new();
-        text::translate_text_component_767_to_777(&mut r, &mut ignored)?;
         write_nbt_text(&mut w, &title_override);
     } else {
-        text::translate_text_component_767_to_777(&mut r, &mut w)?;
+        w.bytes(&title_out.data);
     }
     Ok(OpenScreenOutcome::Forward {
         container_id,
@@ -1364,7 +1399,8 @@ mod tests {
                 assert_eq!(r.varint().unwrap(), 7);
                 assert_eq!(r.varint().unwrap(), 9104);
             }
-            OpenScreenOutcome::Unsupported { .. } => {
+            OpenScreenOutcome::Unsupported { .. }
+            | OpenScreenOutcome::HandledLocally { .. } => {
                 panic!("expected runtime-overridden vanilla menu 9104 to forward")
             }
         }
@@ -2209,5 +2245,69 @@ mod tests {
         assert_eq!(cache_b.resolve_and_apply_creative_slot(36, Some(creq_a)), charged_a);
         assert_eq!(cache_b.containers[&0][10].raw_767, charged_b);
         assert_eq!(cache_b.containers[&0][36].raw_767, charged_a);
+    }
+
+    #[test]
+    fn local_menu_and_oversized_stack_counts_behave_correctly() {
+        let mut remap = RemapTable::new();
+        remap.record_menu(35, "sbp_test:backpack".into());
+        let seen_title = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
+        let seen_title_clone = Arc::clone(&seen_title);
+        let mut reg = BridgeRegistry::new();
+        reg.register_menu_mapper(
+            "sbp_test".into(),
+            Arc::new(move |ctx| {
+                if ctx.resource_id == "sbp_test:backpack" {
+                    *seen_title_clone.lock().unwrap() = ctx.title_nbt.map(<[u8]>::to_vec);
+                    Some(MappedMenu::handle_locally())
+                } else {
+                    None
+                }
+            }),
+        );
+
+        let mut open = Writer::new();
+        open.varint(5);
+        open.varint(35);
+        write_nbt_text(&mut open, "My Backpack");
+        let outcome =
+            translate_open_screen_767_to_777_with_context(&open.data, None, &remap, &reg).unwrap();
+        assert_eq!(outcome, OpenScreenOutcome::HandledLocally { container_id: 5 });
+        let captured = seen_title.lock().unwrap().clone().expect("title_nbt passed");
+        let mut tr = Reader::new(&captured);
+        assert_eq!(read_nbt_value(&mut tr).unwrap(), NbtValue::String("My Backpack".into()));
+
+        // B-BRIDGE-07: slot translation and rewrite_slot_count preserve counts up to i32::MAX unclamped.
+        let stone_777 = vanilla_item_name_to_777("minecraft:stone").unwrap();
+        let stone_767 = map_vanilla_item_777_to_767(stone_777).unwrap();
+        for big_count in [100_000i32, i32::MAX] {
+            let mut slot_w = Writer::new();
+            slot_w.varint(big_count);
+            slot_w.varint(stone_767);
+            slot_w.varint(0);
+            slot_w.varint(0);
+            let mut sr = Reader::new(&slot_w.data);
+            let mut out = Writer::new();
+            let meta = item::translate_slot_767_to_777_with_meta(&mut sr, &mut out, &remap, &reg).unwrap();
+            assert!(meta.synced);
+            assert_eq!(meta.item_777, Some((stone_777, big_count)));
+            let mut out_r = Reader::new(&meta.raw_777);
+            assert_eq!(out_r.varint().unwrap(), big_count);
+            let rewritten = rewrite_slot_count(&meta.raw_767, i32::MAX).unwrap();
+            assert_eq!(Reader::new(&rewritten).varint().unwrap(), i32::MAX);
+        }
+
+        // Local container tracking clears cleanly on close and regular open.
+        let mut cache = ContainerShadowCache::new();
+        cache.open_local_container(5);
+        assert!(cache.is_local_container(5));
+        assert!(!cache.is_local_container(0));
+        cache.open_container(6);
+        assert!(!cache.is_local_container(5));
+        assert!(!cache.is_local_container(6));
+        cache.open_local_container(7);
+        assert!(cache.is_local_container(7));
+        cache.close_container(7);
+        assert!(!cache.is_local_container(7));
     }
 }

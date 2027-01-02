@@ -563,7 +563,12 @@ fn parse_synced_registry_entries(payload: &[u8]) -> Option<(String, Vec<String>)
     let normalized = registry_id.strip_prefix("minecraft:").unwrap_or(&registry_id);
     if !matches!(
         normalized,
-        "painting_variant" | "wolf_variant" | "cat_variant" | "frog_variant" | "enchantment"
+        "painting_variant"
+            | "wolf_variant"
+            | "cat_variant"
+            | "frog_variant"
+            | "enchantment"
+            | "jukebox_song"
     ) {
         return None;
     }
